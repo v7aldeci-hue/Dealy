@@ -9,8 +9,6 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
@@ -47,7 +45,6 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -84,10 +81,9 @@ class MainActivity : AppCompatActivity() {
     private var isServiceBound = false
     private var latestState = ServiceUiState()
     private var selectedLibraryId: String = LibraryManager.MANUAL_LIBRARY_ID
-    private var lastPlayingLibIdForUi: String? = null
+    private var browsingLibraryId: String? = null
     private var lastLibrariesRenderKey: String = ""
     private var userDraggingSeekBar = false
-    private var updatingLiveEdgeSwitchUi = false
     private var pendingAutoSyncAfterPermission = false
     private var pendingOverlayAfterPermission = false
 
@@ -126,7 +122,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeStatusDot: View
     private lateinit var pulseRingView: PulseRingView
     private lateinit var heroCircleButton: FrameLayout
-    private lateinit var heroEmblemView: View
+    private lateinit var heroEmblemView: VectorIconView
     private lateinit var tvHomeElapsedPill: TextView
     private lateinit var tvHomeSyncSubtext: TextView
     private lateinit var btnHomePlayPause: FrameLayout
@@ -146,13 +142,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var seekDelay: SeekBar
     private lateinit var tvStopwatchDisplay: TextView
     private lateinit var btnTwoTapSync: TextView
-    private lateinit var swLiveEdgeRecovery: Switch
+    private lateinit var swEarphoneNoMute: Switch
+    private lateinit var tvCalibrationValue: TextView
 
-    // === Page 3 (Left — Unified Libraries & Persistent 2-Column Square Channels) UI references ===
+    // === Page 3 (Left — Libraries & In-Page 2-Column Square Channels) UI references ===
     private lateinit var tvLibrariesSubtitle: TextView
     private lateinit var librariesGridScroll: ScrollView
     private lateinit var librariesGridContainer: LinearLayout
-    private lateinit var channelsSectionContainer: LinearLayout
+    private lateinit var channelBrowserContainer: LinearLayout
+    private lateinit var tvChannelBrowserTitle: TextView
+    private lateinit var tvChannelBrowserCount: TextView
+    private lateinit var btnChannelBrowserManage: TextView
     private lateinit var channelsGridContainer: LinearLayout
 
     private val stateListener: (ServiceUiState) -> Unit = { state ->
@@ -166,8 +166,6 @@ class MainActivity : AppCompatActivity() {
             val svc = localBinder.getService()
             playbackService = svc
             isServiceBound = true
-            libraryManager.ensureLoadedFromDisk()
-            refreshLibrariesPageUi()
             svc.addStateListener(stateListener)
             if (pendingAutoSyncAfterPermission) {
                 pendingAutoSyncAfterPermission = false
@@ -231,24 +229,33 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = COLOR_HOME_BG
 
         libraryManager = LibraryManager.getInstance(applicationContext)
-        libraryManager.ensureLoadedFromDisk()
         prefs = FootSyncPrefs(this)
-        selectedLibraryId = resolveBestSelectedLibraryId(libraryManager.getLibraries())
+        selectedLibraryId = libraryManager.getActiveLibrary().id
 
         val rootView = buildRootPagerLayout()
         applyFontRecursively(rootView)
         setContentView(rootView)
 
         refreshLibrariesPageUi()
+        refreshCalibrationReadout()
         requestNotificationPermissionIfNeeded()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (pager.currentPage != PAGE_HOME) {
-                    pager.scrollToPage(PAGE_HOME, animated = true)
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    pager.currentPage == PAGE_LIBRARIES && browsingLibraryId != null -> {
+                        browsingLibraryId = null
+                        refreshLibrariesPageUi()
+                    }
+
+                    pager.currentPage != PAGE_HOME -> {
+                        pager.scrollToPage(PAGE_HOME, animated = true)
+                    }
+
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
                 }
             }
         })
@@ -264,16 +271,12 @@ class MainActivity : AppCompatActivity() {
             val svcIntent = Intent(this, RadioPlaybackService::class.java)
             bindService(svcIntent, serviceConnection, Context.BIND_AUTO_CREATE)
         }
-        libraryManager.ensureLoadedFromDisk()
-        refreshLibrariesPageUi()
         playbackService?.addStateListener(stateListener)
         pulseRingView.resumeAnimation()
     }
 
     override fun onResume() {
         super.onResume()
-        libraryManager.ensureLoadedFromDisk()
-        refreshLibrariesPageUi()
         AppVersionGate.check(this)
     }
 
@@ -298,7 +301,7 @@ class MainActivity : AppCompatActivity() {
             }
             isServiceBound = false
         }
-        ioExecutor.shutdown()
+        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -455,7 +458,7 @@ class MainActivity : AppCompatActivity() {
             ).apply {
                 topMargin = dp(12)
             }
-            setOnClickListener { openSequentialChannelsQuickView() }
+            setOnClickListener { pager.scrollToPage(PAGE_LIBRARIES, animated = true) }
         }
         applySpringTouch(stationPill)
 
@@ -521,17 +524,8 @@ class MainActivity : AppCompatActivity() {
         }
         applySpringTouch(heroCircleButton)
 
-        val whiteLogoBitmap = loadWhiteLogoBitmap()
-        heroEmblemView = if (whiteLogoBitmap != null) {
-            ImageView(this).apply {
-                setImageBitmap(whiteLogoBitmap)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                layoutParams = FrameLayout.LayoutParams(dp(110), dp(110), Gravity.CENTER)
-            }
-        } else {
-            VectorIconView(this, IconType.FINGERPRINT, Color.WHITE).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(106), dp(106), Gravity.CENTER)
-            }
+        heroEmblemView = VectorIconView(this, IconType.FINGERPRINT, Color.WHITE).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(106), dp(106), Gravity.CENTER)
         }
         heroCircleButton.addView(heroEmblemView)
 
@@ -579,18 +573,18 @@ class MainActivity : AppCompatActivity() {
         }
         centerArea.addView(tvHomeSyncSubtext)
 
-        // Sync result banner (confirmation / cancellation / error message) in app blue theme with crisp white text
+        // Sync result banner (confirmation / cancellation / error message)
         tvHomeBanner = TextView(this).apply {
             visibility = View.GONE
-            setTextColor(Color.WHITE)
+            setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = appTypefaceBold
+            typeface = appTypeface
             gravity = Gravity.CENTER
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(14), dp(8), dp(14), dp(8))
             background = roundedDrawable(
-                Color.parseColor("#112034"),
-                Color.parseColor("#550088FF"),
+                Color.parseColor("#182130"),
+                Color.parseColor("#2B3B52"),
                 dp(1),
                 dp(12).toFloat()
             )
@@ -760,74 +754,6 @@ class MainActivity : AppCompatActivity() {
         val fill = if (isListening) COLOR_SHAZAM_BLUE else COLOR_HERO_IDLE
         val stroke = if (isListening) Color.parseColor("#66C2E8FF") else Color.parseColor("#22FFFFFF")
         return rippleButtonDrawable(fill, stroke, dp(92).toFloat())
-    }
-
-    private fun loadWhiteLogoBitmap(): Bitmap? {
-        return try {
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeResource(resources, R.drawable.ic_app_logo, boundsOpts)
-            val maxDim = max(boundsOpts.outWidth, boundsOpts.outHeight)
-            var sample = 1
-            while (maxDim / sample > 512) {
-                sample *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val src = BitmapFactory.decodeResource(resources, R.drawable.ic_app_logo, decodeOpts)
-                ?: return null
-            val w = src.width
-            val h = src.height
-            val pixels = IntArray(w * h)
-            src.getPixels(pixels, 0, w, 0, 0, w, h)
-            src.recycle()
-
-            var minX = w
-            var minY = h
-            var maxX = -1
-            var maxY = -1
-
-            for (y in 0 until h) {
-                val rowOffset = y * w
-                for (x in 0 until w) {
-                    val idx = rowOffset + x
-                    val p = pixels[idx]
-                    val srcA = (p ushr 24) and 0xFF
-                    val r = (p shr 16) and 0xFF
-                    val g = (p shr 8) and 0xFF
-                    val b = p and 0xFF
-                    val lum = max(r, max(g, b))
-                    val rawAlpha = if (lum <= 8) 0 else (((lum - 8) * 255) / 247).coerceIn(0, 255)
-                    val alpha = (rawAlpha * srcA) / 255
-                    pixels[idx] = (alpha shl 24) or 0x00FFFFFF
-                    if (alpha > 12) {
-                        if (x < minX) minX = x
-                        if (x > maxX) maxX = x
-                        if (y < minY) minY = y
-                        if (y > maxY) maxY = y
-                    }
-                }
-            }
-
-            val full = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            full.setPixels(pixels, 0, w, 0, 0, w, h)
-
-            if (maxX > minX && maxY > minY) {
-                val pad = 2
-                val cx = (minX - pad).coerceAtLeast(0)
-                val cy = (minY - pad).coerceAtLeast(0)
-                val cw = (maxX - cx + 1 + pad).coerceAtMost(w - cx)
-                val ch = (maxY - cy + 1 + pad).coerceAtMost(h - cy)
-                val cropped = Bitmap.createBitmap(full, cx, cy, cw, ch)
-                if (cropped !== full) full.recycle()
-                cropped
-            } else {
-                full
-            }
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     // =========================================================================
@@ -1190,8 +1116,8 @@ class MainActivity : AppCompatActivity() {
         stopwatchCard.addView(swRow)
         content.addView(stopwatchCard)
 
-        // 4. Live Edge Recovery & Sync Settings Card
-        content.addView(makeSectionHeading("إعدادات المزامنة والبث المباشر").apply {
+        // 4. Sync & Audio Calibration Card (Earphone Toggle + Continuous Sync Note + Calibration Trim)
+        content.addView(makeSectionHeading("إعدادات المزامنة والمعايرة").apply {
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(20)
         })
 
@@ -1199,32 +1125,32 @@ class MainActivity : AppCompatActivity() {
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
         }
 
-        val liveEdgeRow = LinearLayout(this).apply {
+        val earphoneRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = matchWrap()
         }
 
-        val liveEdgeCol = LinearLayout(this).apply {
+        val earphoneCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        liveEdgeCol.addView(TextView(this).apply {
-            text = "الاستمرار بالبث المباشر"
+        earphoneCol.addView(TextView(this).apply {
+            text = "سماعة أذن (بدون كتم)"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = appTypefaceBold
         })
-        liveEdgeCol.addView(TextView(this).apply {
-            text = "القفز تلقائياً للحظة المباشرة عند تقطيع الإنترنت مع الحفاظ على المزامنة"
+        earphoneCol.addView(TextView(this).apply {
+            text = "إبقاء صوت الراديو يعمل أثناء استماع الميكروفون للتلفاز"
             setTextColor(COLOR_GRAY_SUBTITLE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = appTypeface
         })
 
-        swLiveEdgeRecovery = Switch(this).apply {
-            isChecked = playbackService?.isLiveEdgeRecoveryEnabled() ?: loadLiveEdgeRecoveryPrefLocal()
+        swEarphoneNoMute = Switch(this).apply {
+            isChecked = prefs.isEarphoneNoMuteEnabled()
             typeface = appTypeface
             thumbTintList = ColorStateList.valueOf(Color.WHITE)
             trackTintList = ColorStateList(
@@ -1232,16 +1158,80 @@ class MainActivity : AppCompatActivity() {
                 intArrayOf(COLOR_ACCENT_BLUE, Color.parseColor("#444444"))
             )
             setOnCheckedChangeListener { _, isChecked ->
-                if (updatingLiveEdgeSwitchUi) return@setOnCheckedChangeListener
-                playbackService?.setLiveEdgeRecoveryEnabled(isChecked)
-                saveLiveEdgeRecoveryPrefLocal(isChecked)
+                prefs.setEarphoneNoMuteEnabled(isChecked)
             }
         }
 
-        liveEdgeRow.addView(liveEdgeCol)
-        liveEdgeRow.addView(swLiveEdgeRecovery)
+        earphoneRow.addView(earphoneCol)
+        earphoneRow.addView(swEarphoneNoMute)
 
-        calCard.addView(liveEdgeRow)
+        val div1 = makeSubtleDivider()
+
+        val continuousNote = TextView(this).apply {
+            text = "المزامنة التلقائية تعمل بشكل مستمر دون مهلة زمنية حتى التحقق المزدوج أو الإلغاء يدوياً."
+            setTextColor(COLOR_GRAY_SUBTITLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = appTypeface
+            layoutParams = matchWrap()
+        }
+
+        val div2 = makeSubtleDivider()
+
+        val calTitle = TextView(this).apply {
+            text = "معايرة السماعة / البلوتوث"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = appTypefaceBold
+        }
+        val calSub = TextView(this).apply {
+            text = "تصحيح ثابت يُضاف تلقائياً بعد المزامنة (-2.00 إلى +2.00 ث • اضغط الرقم للتصفير)"
+            setTextColor(COLOR_GRAY_SUBTITLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = appTypeface
+            layoutParams = matchWrap().apply { topMargin = dp(2) }
+        }
+
+        val calRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = matchWrap().apply { topMargin = dp(10) }
+        }
+
+        val btnCalMinus = makePillButton("-0.05 ث", Color.parseColor("#2B2B2B"), Color.WHITE, heightDp = 40).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            setOnClickListener { adjustCalibration(-0.05) }
+        }
+
+        tvCalibrationValue = TextView(this).apply {
+            setTextColor(COLOR_ACCENT_BLUE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            typeface = appTypefaceBold
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+            setOnClickListener {
+                prefs.setCalibrationTrimSec(0.0)
+                refreshCalibrationReadout()
+                toast("تم تصفير معايرة السماعة.")
+            }
+        }
+
+        val btnCalPlus = makePillButton("+0.05 ث", Color.parseColor("#2B2B2B"), Color.WHITE, heightDp = 40).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            setOnClickListener { adjustCalibration(+0.05) }
+        }
+
+        calRow.addView(btnCalMinus)
+        calRow.addView(tvCalibrationValue)
+        calRow.addView(btnCalPlus)
+
+        calCard.addView(earphoneRow)
+        calCard.addView(div1)
+        calCard.addView(continuousNote)
+        calCard.addView(div2)
+        calCard.addView(calTitle)
+        calCard.addView(calSub)
+        calCard.addView(calRow)
         content.addView(calCard)
 
         scroll.addView(content)
@@ -1350,9 +1340,9 @@ class MainActivity : AppCompatActivity() {
             layoutParams = matchWrap()
         }
 
-        // Unified ScrollView: Compact 2-Column Square Libraries on top + Persistent 2-Column Square Channels directly below
+        // Mode A: 2-Column Shazam-Style Library Card Grid
         librariesGridScroll = ScrollView(this).apply {
-            isFillViewport = false
+            isFillViewport = true
             overScrollMode = View.OVER_SCROLL_ALWAYS
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1361,50 +1351,140 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val unifiedContent = LinearLayout(this).apply {
+        librariesGridContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             setPadding(dp(14), dp(2), dp(14), dp(28))
             layoutParams = matchWrap()
         }
+        librariesGridScroll.addView(librariesGridContainer)
 
-        librariesGridContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-            layoutParams = matchWrap()
-        }
-
-        channelsSectionContainer = LinearLayout(this).apply {
+        // Mode B: In-Page Shazam 2-Column Square Channel Cards Grid
+        channelBrowserContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             visibility = View.GONE
-            layoutParams = matchWrap().apply { topMargin = dp(16) }
-        }
-
-        val sectionDivider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#262626"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(1)
-            ).apply { bottomMargin = dp(14) }
+                0,
+                1f
+            )
+        }
+
+        val browserHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(10))
+            layoutParams = matchWrap()
+        }
+
+        val btnBackToLibs = makePillButton(
+            text = "← رجوع للمكتبات",
+            bgColor = Color.parseColor("#232323"),
+            textColor = Color.WHITE,
+            heightDp = 36,
+            textSizeSp = 12.5f
+        ).apply {
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            )
+            setOnClickListener {
+                browsingLibraryId = null
+                refreshLibrariesPageUi()
+            }
+        }
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+
+        val btnAddManualInBrowser = makePillButton(
+            text = "+ رابط يدوي",
+            bgColor = Color.parseColor("#232323"),
+            textColor = COLOR_ACCENT_BLUE,
+            heightDp = 36,
+            textSizeSp = 12.5f
+        ).apply {
+            setPadding(dp(11), 0, dp(11), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            )
+            setOnClickListener { showAddManualUrlDialog() }
+        }
+
+        btnChannelBrowserManage = makePillButton(
+            text = "إدارة",
+            bgColor = Color.parseColor("#232323"),
+            textColor = COLOR_GRAY_SUBTITLE,
+            heightDp = 36,
+            textSizeSp = 12.5f
+        ).apply {
+            setPadding(dp(11), 0, dp(11), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            ).apply { marginStart = dp(6) }
+            setOnClickListener {
+                val id = browsingLibraryId ?: return@setOnClickListener
+                showManageLibraryDialog(id)
+            }
+        }
+
+        browserHeader.addView(btnBackToLibs)
+        browserHeader.addView(spacer)
+        browserHeader.addView(btnAddManualInBrowser)
+        browserHeader.addView(btnChannelBrowserManage)
+
+        val browserInfoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(2), dp(16), dp(10))
+            layoutParams = matchWrap()
+        }
+
+        tvChannelBrowserTitle = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = appTypefaceBold
+        }
+        tvChannelBrowserCount = TextView(this).apply {
+            setTextColor(COLOR_GRAY_SUBTITLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = appTypeface
+            layoutParams = matchWrap().apply { topMargin = dp(2) }
+        }
+        browserInfoRow.addView(tvChannelBrowserTitle)
+        browserInfoRow.addView(tvChannelBrowserCount)
+
+        val channelsScroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
         }
 
         channelsGridContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(14), dp(2), dp(14), dp(28))
             layoutParams = matchWrap()
         }
+        channelsScroll.addView(channelsGridContainer)
 
-        channelsSectionContainer.addView(sectionDivider)
-        channelsSectionContainer.addView(channelsGridContainer)
-
-        unifiedContent.addView(librariesGridContainer)
-        unifiedContent.addView(channelsSectionContainer)
-        librariesGridScroll.addView(unifiedContent)
+        channelBrowserContainer.addView(browserHeader)
+        channelBrowserContainer.addView(browserInfoRow)
+        channelBrowserContainer.addView(channelsScroll)
 
         page.addView(topBar)
         page.addView(tvLibrariesSubtitle)
         page.addView(librariesGridScroll)
+        page.addView(channelBrowserContainer)
         return page
     }
 
@@ -1412,106 +1492,69 @@ class MainActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(14), dp(18), dp(14), dp(14))
             background = roundedDrawable(
                 fillColor = COLOR_LIB_CARD_BG,
                 strokeColor = Color.parseColor("#2E2E2E"),
                 strokeWidthPx = dp(1),
                 radiusPx = dp(16).toFloat()
             )
-            clipToOutline = true
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(16).toFloat())
-                }
-            }
+            minimumHeight = dp(246)
             setOnClickListener { showAddLibraryChooserDialog() }
         }
         applySpringTouch(card)
 
-        // True 1:1 square upper area matching Shazam library cards
-        val coverArea = SquareFrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(Color.parseColor("#232323"))
-                val r = dp(16).toFloat()
-                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            }
-        }
-
-        val coverContent = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
-            )
-        }
-
         val musicIcon = VectorIconView(this, IconType.MUSIC_NOTE, Color.WHITE).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                topMargin = dp(4)
+            }
         }
 
         val title = TextView(this).apply {
             text = "إضافة مكتبة صوتيات"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = appTypefaceBold
             gravity = Gravity.CENTER
-            maxLines = 2
-            layoutParams = matchWrap().apply { topMargin = dp(8) }
+            layoutParams = matchWrap().apply { topMargin = dp(14) }
         }
 
         val desc = TextView(this).apply {
-            text = "M3U / JSON / XML / TXT / GX"
+            text = "M3U / M3U8 / JSON / XML / TXT / GX / Sunplus / ALI"
             setTextColor(COLOR_GRAY_SUBTITLE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = appTypeface
             gravity = Gravity.CENTER
-            maxLines = 2
-            layoutParams = matchWrap().apply { topMargin = dp(4) }
+            layoutParams = matchWrap().apply { topMargin = dp(8) }
         }
 
-        coverContent.addView(musicIcon)
-        coverContent.addView(title)
-        coverContent.addView(desc)
-        coverArea.addView(coverContent)
-
-        val footerArea = FrameLayout(this).apply {
-            setPadding(dp(10), dp(14), dp(10), dp(14))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(70)
-            )
+        val flexSpace = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
         }
 
         val ctaButton = TextView(this).apply {
             text = "إضافة مكتبة"
             setTextColor(Color.BLACK)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = appTypefaceBold
             gravity = Gravity.CENTER
+            minHeight = dp(40)
             background = rippleButtonDrawable(
                 fillColor = Color.WHITE,
                 strokeColor = Color.TRANSPARENT,
                 radiusPx = dp(10).toFloat()
             )
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = matchWrap().apply { topMargin = dp(14) }
             setOnClickListener { showAddLibraryChooserDialog() }
         }
         applySpringTouch(ctaButton)
-        footerArea.addView(ctaButton)
 
-        card.addView(coverArea)
-        card.addView(footerArea)
+        card.addView(musicIcon)
+        card.addView(title)
+        card.addView(desc)
+        card.addView(flexSpace)
+        card.addView(ctaButton)
         return card
     }
 
@@ -1522,10 +1565,11 @@ class MainActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
+            minimumHeight = dp(246)
             background = roundedDrawable(
                 fillColor = COLOR_LIB_CARD_BG,
-                strokeColor = if (isSelected || isPlayingLib) COLOR_ACCENT_BLUE else Color.parseColor("#262626"),
-                strokeWidthPx = if (isSelected || isPlayingLib) dp(1.5f) else dp(1),
+                strokeColor = if (isPlayingLib) COLOR_ACCENT_BLUE else Color.parseColor("#262626"),
+                strokeWidthPx = if (isPlayingLib) dp(1.5f) else dp(1),
                 radiusPx = dp(16).toFloat()
             )
             clipToOutline = true
@@ -1537,12 +1581,8 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 selectedLibraryId = lib.id
                 libraryManager.setActiveLibrary(lib.id)
+                browsingLibraryId = lib.id
                 refreshLibrariesPageUi()
-                if (lib.isManualDefault && lib.channels.isEmpty()) {
-                    showAddManualUrlDialog()
-                } else if (lib.channels.isNotEmpty()) {
-                    scrollToChannelsSection()
-                }
             }
             setOnLongClickListener {
                 if (!lib.isManualDefault) {
@@ -1570,13 +1610,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val iconCircle = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER)
             background = if (isPlayingLib || isSelected) {
                 roundedDrawable(
                     fillColor = Color.parseColor("#220A84FF"),
                     strokeColor = COLOR_ACCENT_BLUE,
                     strokeWidthPx = dp(2),
-                    radiusPx = dp(34).toFloat()
+                    radiusPx = dp(37).toFloat()
                 )
             } else {
                 null
@@ -1585,28 +1625,14 @@ class MainActivity : AppCompatActivity() {
                 VectorIconView(
                     this@MainActivity,
                     IconType.MUSIC_NOTE,
-                    if (isPlayingLib || isSelected) COLOR_ACCENT_BLUE else Color.parseColor("#545454")
+                    if (isPlayingLib) COLOR_ACCENT_BLUE else Color.parseColor("#545454")
                 ),
-                FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER)
+                FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
             )
         }
         coverArea.addView(iconCircle)
 
-        if (lib.isManualDefault) {
-            val addManualBtn = FrameLayout(this).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.TOP or Gravity.END).apply {
-                    topMargin = dp(6)
-                    marginEnd = dp(6)
-                }
-                background = rippleButtonDrawable(Color.parseColor("#55000000"), Color.TRANSPARENT, dp(17).toFloat())
-                setOnClickListener { showAddManualUrlDialog() }
-                addView(
-                    VectorIconView(this@MainActivity, IconType.PLUS, Color.WHITE),
-                    FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER)
-                )
-            }
-            coverArea.addView(addManualBtn)
-        } else {
+        if (!lib.isManualDefault) {
             val menuBtn = FrameLayout(this).apply {
                 layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.TOP or Gravity.END).apply {
                     topMargin = dp(6)
@@ -1622,79 +1648,44 @@ class MainActivity : AppCompatActivity() {
             coverArea.addView(menuBtn)
         }
 
-        card.addView(coverArea)
-
-        if (lib.isManualDefault) {
-            val footerArea = FrameLayout(this).apply {
-                setPadding(dp(10), dp(14), dp(10), dp(14))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(70)
-                )
-            }
-
-            val manualBoxButton = TextView(this).apply {
-                text = "روابط يدوية"
-                setTextColor(Color.BLACK)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = appTypefaceBold
-                gravity = Gravity.CENTER
-                background = rippleButtonDrawable(
-                    fillColor = Color.WHITE,
-                    strokeColor = Color.TRANSPARENT,
-                    radiusPx = dp(10).toFloat()
-                )
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-                setOnClickListener { showAddManualUrlDialog() }
-            }
-            applySpringTouch(manualBoxButton)
-            footerArea.addView(manualBoxButton)
-            card.addView(footerArea)
-        } else {
-            val infoSection = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutDirection = View.LAYOUT_DIRECTION_RTL
-                setPadding(dp(12), dp(6), dp(12), dp(8))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(70)
-                )
-            }
-
-            val nameView = TextView(this).apply {
-                text = lib.name
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = appTypefaceBold
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-
-            val countText = when (lib.channels.size) {
-                0 -> "فارغة"
-                1 -> "قناة واحدة"
-                2 -> "قناتان"
-                else -> "${lib.channels.size} قناة"
-            }
-
-            val countView = TextView(this).apply {
-                text = if (isPlayingLib) "$countText • قيد التشغيل" else countText
-                setTextColor(if (isPlayingLib || isSelected) COLOR_ACCENT_BLUE else COLOR_GRAY_SUBTITLE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                typeface = appTypeface
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = matchWrap().apply { topMargin = dp(2) }
-            }
-
-            infoSection.addView(nameView)
-            infoSection.addView(countView)
-            card.addView(infoSection)
+        val infoSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12), dp(11), dp(12), dp(12))
+            layoutParams = matchWrap()
         }
+
+        val nameView = TextView(this).apply {
+            text = lib.name
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = appTypefaceBold
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        val countText = when (lib.channels.size) {
+            0 -> "فارغة"
+            1 -> "قناة واحدة"
+            2 -> "قناتان"
+            else -> "${lib.channels.size} قناة"
+        }
+
+        val countView = TextView(this).apply {
+            text = if (isPlayingLib) "$countText • قيد التشغيل" else countText
+            setTextColor(if (isPlayingLib) COLOR_ACCENT_BLUE else COLOR_GRAY_SUBTITLE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = appTypeface
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = matchWrap().apply { topMargin = dp(4) }
+        }
+
+        infoSection.addView(nameView)
+        infoSection.addView(countView)
+
+        card.addView(coverArea)
+        card.addView(infoSection)
         return card
     }
 
@@ -2036,17 +2027,6 @@ class MainActivity : AppCompatActivity() {
             state.connectionStatus
         )
 
-        if (swLiveEdgeRecovery.isChecked != state.liveEdgeRecoveryEnabled) {
-            updatingLiveEdgeSwitchUi = true
-            swLiveEdgeRecovery.isChecked = state.liveEdgeRecoveryEnabled
-            updatingLiveEdgeSwitchUi = false
-        }
-
-        if (!state.libraryId.isNullOrBlank() && state.libraryId != lastPlayingLibIdForUi) {
-            lastPlayingLibIdForUi = state.libraryId
-            selectedLibraryId = state.libraryId
-        }
-
         // --- Page 3 (Left Libraries / Channels) highlight refresh only when active station changes ---
         val libRenderKey = "${state.libraryId}|${state.channelIndex}|${state.channelUrl}|${state.totalChannels}"
         if (libRenderKey != lastLibrariesRenderKey) {
@@ -2055,70 +2035,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openSequentialChannelsQuickView() {
-        val libs = libraryManager.getLibraries()
-        val targetLibId = latestState.libraryId
-            ?.takeIf { id -> libs.any { it.id == id } }
-            ?: selectedLibraryId.takeIf { id -> libs.any { it.id == id } }
-            ?: libs.firstOrNull { it.channels.isNotEmpty() }?.id
-            ?: libs.firstOrNull()?.id
-
-        if (targetLibId != null) {
-            selectedLibraryId = targetLibId
-            libraryManager.setActiveLibrary(targetLibId)
-        }
-        refreshLibrariesPageUi()
-        pager.scrollToPage(PAGE_LIBRARIES, animated = true)
-
-        val activeLib = libs.firstOrNull { it.id == selectedLibraryId }
-        if (activeLib != null && activeLib.channels.isNotEmpty()) {
-            scrollToChannelsSection()
-        }
-    }
-
-    private fun scrollToChannelsSection() {
-        librariesGridScroll.post {
-            val targetY = (channelsSectionContainer.top - dp(4)).coerceAtLeast(0)
-            librariesGridScroll.smoothScrollTo(0, targetY)
-        }
-    }
-
-    private fun resolveBestSelectedLibraryId(libs: List<RadioLibrary>): String {
-        if (libs.isEmpty()) return LibraryManager.MANUAL_LIBRARY_ID
-        val currentSelected = libs.firstOrNull { it.id == selectedLibraryId }
-        if (currentSelected != null && currentSelected.channels.isNotEmpty()) {
-            return currentSelected.id
-        }
-        val playingLib = latestState.libraryId?.let { id ->
-            libs.firstOrNull { it.id == id && it.channels.isNotEmpty() }
-        }
-        if (playingLib != null) return playingLib.id
-
-        val lastPlayedLib = prefs.getLastPlayingLibraryId()?.let { id ->
-            libs.firstOrNull { it.id == id && it.channels.isNotEmpty() }
-        }
-        if (lastPlayedLib != null) return lastPlayedLib.id
-
-        val activeSavedLib = prefs.getActiveLibraryId()?.let { id ->
-            libs.firstOrNull { it.id == id && it.channels.isNotEmpty() }
-        }
-        if (activeSavedLib != null) return activeSavedLib.id
-
-        val firstNonEmpty = libs.firstOrNull { it.channels.isNotEmpty() }
-        if (firstNonEmpty != null) return firstNonEmpty.id
-
-        return currentSelected?.id ?: libs.first().id
-    }
-
     private fun refreshLibrariesPageUi() {
         val libs = libraryManager.getLibraries()
-        selectedLibraryId = resolveBestSelectedLibraryId(libs)
+        if (libs.none { it.id == selectedLibraryId }) {
+            selectedLibraryId = libs.first().id
+        }
 
-        val activeLib = libs.firstOrNull { it.id == selectedLibraryId } ?: libs.first()
-        tvLibrariesSubtitle.visibility = View.VISIBLE
-        librariesGridScroll.visibility = View.VISIBLE
-        renderLibrariesTwoColumnGrid(libs)
-        renderInPageChannelGrid(activeLib)
+        val openLibId = browsingLibraryId
+        val openLib = if (openLibId != null) libs.firstOrNull { it.id == openLibId } else null
+
+        if (openLib == null) {
+            browsingLibraryId = null
+            tvLibrariesSubtitle.visibility = View.VISIBLE
+            librariesGridScroll.visibility = View.VISIBLE
+            channelBrowserContainer.visibility = View.GONE
+            renderLibrariesTwoColumnGrid(libs)
+        } else {
+            tvLibrariesSubtitle.visibility = View.GONE
+            librariesGridScroll.visibility = View.GONE
+            channelBrowserContainer.visibility = View.VISIBLE
+            renderInPageChannelGrid(openLib)
+        }
     }
 
     private fun renderLibrariesTwoColumnGrid(libs: List<RadioLibrary>) {
@@ -2143,7 +2080,7 @@ class MainActivity : AppCompatActivity() {
             val leftCard = cards[i]
             leftCard.layoutParams = LinearLayout.LayoutParams(
                 0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 1f
             ).apply {
                 marginEnd = dp(6)
@@ -2154,7 +2091,7 @@ class MainActivity : AppCompatActivity() {
                 val rightCard = cards[i + 1]
                 rightCard.layoutParams = LinearLayout.LayoutParams(
                     0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
                     1f
                 ).apply {
                     marginStart = dp(6)
@@ -2176,12 +2113,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderInPageChannelGrid(lib: RadioLibrary) {
+        tvChannelBrowserTitle.text = lib.name
+        tvChannelBrowserCount.text =
+            "${lib.channels.size} قناة بالترتيب التسلسلي • اضغط للتشغيل أو اضغط مطولاً للحذف"
+        btnChannelBrowserManage.visibility = if (lib.isManualDefault) View.GONE else View.VISIBLE
+
         channelsGridContainer.removeAllViews()
         if (lib.channels.isEmpty()) {
-            channelsSectionContainer.visibility = View.GONE
+            val emptyView = TextView(this).apply {
+                text = if (lib.isManualDefault) {
+                    "لا توجد روابط يدوية بعد.\nاضغط \"+ رابط يدوي\" لإضافة رابط بث مباشر."
+                } else {
+                    "هذه المكتبة فارغة."
+                }
+                setTextColor(COLOR_GRAY_SUBTITLE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = appTypeface
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(36), dp(16), dp(36))
+            }
+            channelsGridContainer.addView(emptyView)
             return
         }
-        channelsSectionContainer.visibility = View.VISIBLE
 
         val total = lib.channels.size
         var i = 0
@@ -2231,24 +2184,18 @@ class MainActivity : AppCompatActivity() {
         applyFontRecursively(channelsGridContainer)
     }
 
-    private fun loadLiveEdgeRecoveryPrefLocal(): Boolean {
-        return try {
-            applicationContext
-                .getSharedPreferences(LIVE_EDGE_PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_LIVE_EDGE_RECOVERY, true)
-        } catch (_: Throwable) {
-            true
-        }
+    private fun adjustCalibration(deltaSec: Double) {
+        val updated = ((prefs.getCalibrationTrimSec() + deltaSec) * 20.0).roundToInt() / 20.0
+        prefs.setCalibrationTrimSec(updated.coerceIn(-2.0, 2.0))
+        refreshCalibrationReadout()
     }
 
-    private fun saveLiveEdgeRecoveryPrefLocal(enabled: Boolean) {
-        try {
-            applicationContext
-                .getSharedPreferences(LIVE_EDGE_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_LIVE_EDGE_RECOVERY, enabled)
-                .apply()
-        } catch (_: Throwable) {
+    private fun refreshCalibrationReadout() {
+        val v = prefs.getCalibrationTrimSec()
+        tvCalibrationValue.text = if (abs(v) < 0.001) {
+            "0.00 ث"
+        } else {
+            String.format(Locale.US, "%+.2f ث", v)
         }
     }
 
@@ -2541,8 +2488,8 @@ class MainActivity : AppCompatActivity() {
     private fun handleImportResult(res: ImportResult) {
         if (res.success && res.library != null) {
             selectedLibraryId = res.library.id
+            browsingLibraryId = res.library.id
             refreshLibrariesPageUi()
-            scrollToChannelsSection()
             toast("تم استيراد ${res.channelCount} قناة (${res.detectedFormat}) إلى \"${res.library.name}\"")
         } else {
             toast(res.errorMessage ?: "فشل استيراد المكتبة.")
@@ -2581,6 +2528,9 @@ class MainActivity : AppCompatActivity() {
                                     .setMessage("هل تريد حذف مكتبة \"${lib.name}\" وجميع قنواتها (${lib.channels.size})؟")
                                     .setPositiveButton("حذف") { _, _ ->
                                         if (libraryManager.deleteLibrary(lib.id)) {
+                                            if (browsingLibraryId == lib.id) {
+                                                browsingLibraryId = null
+                                            }
                                             selectedLibraryId = libraryManager.getActiveLibrary().id
                                             refreshLibrariesPageUi()
                                             toast("تم حذف المكتبة.")
@@ -3418,8 +3368,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val APP_FONT_ASSET_PATH = "fonts/app_font.ttf"
-        private const val LIVE_EDGE_PREFS_NAME = "footsync_live_edge_prefs"
-        private const val KEY_LIVE_EDGE_RECOVERY = "live_edge_recovery_enabled"
 
         private const val PAGE_LIBRARIES = 0
         private const val PAGE_HOME = 1
